@@ -1,9 +1,6 @@
 # Elvia for HomeAssistant
 
-![GitHub release (latest by date)](https://img.shields.io/github/v/release/sindrebroch/ha-elvia?style=flat-square)
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-
-[!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/sindrebroch)
 
 HomeAssistant-integration for Elvia
 
@@ -28,9 +25,8 @@ HomeAssistant-integration for Elvia
 <details>
    <summary>Manual installation</summary>
 
-   1. Download the `Source code (zip)` file from the
-      [latest release](https://github.com/sindrebroch/ha-elvia/releases/latest).
-   2. Unpack the release and copy the `custom_components/elvia` directory
+   1. Download the [source code](https://github.com/eaugum/HA-Elvia/archive/refs/heads/main.zip).
+   2. Unpack it and copy the `custom_components/elvia` directory
       into the `custom_components` directory of your Home Assistant
       installation.
    3. Restart Home Assistant.
@@ -39,24 +35,33 @@ HomeAssistant-integration for Elvia
 
 
 ## Sensors
-- Energy price
-   - Daily tariff (array of hourly values for the day)
 
-- Fixed price hourly
-- Fixed price level
-- Fixed price monthly
+### Prices
+- **Energy price** (NOK/kWh), with `daily_tariff` (today's prices) as an attribute
+- **Fixed price hourly**, **Fixed price level info**, **Fixed price monthly level**
+- **Low grid energy price** (binary sensor): on while Elvia marks the price as `CHEAP` (nights and weekends)
+- **Next energy price change**: when the energy price changes next, with the new price and level. Looks three days ahead, so it works across weekends.
 
-- Average max
-   - Current month
-   - Previous month
+### Capacity step (effekttrinn)
+The monthly fixed price is set by the average of the three highest hours, each on a different day.
+- **Average max hours** and **Max hour 1–3** for the current and previous month (1 is the highest)
+- **Capacity headroom this hour** (kWh): the most this hour can use without moving you to the next capacity step. Combines Elvia's max hours with the newer meter values. Attributes show the current step, the next threshold and what the next step costs extra per month.
 
-- Max hours [1, 2, 3]
-   - Current month
-      - StartTime (attribute)
-      - EndTime (attribute)
-   - Previous month
-      - StartTime (attribute)
-      - EndTime (attribute)
+With a power sensor (see below):
+- **Consumption this hour** (kWh), measured live from the power sensor
+- **Capacity step at risk** (binary sensor): on when the hour, at the current power, will end above the headroom. Use it to pause EV charging or the water heater.
+
+### Cost
+- **Grid cost this month** (NOK): energy cost of every metered hour plus the fixed price so far
+- **Grid cost forecast this month** (NOK)
+
+Meter values from Elvia lag a couple of hours, so cost and headroom are based on data up to then.
+
+## Options
+Under the integration's **Configure** you can choose a power sensor (W or kW), for example from an AMS reader (Tibber Pulse, Futurehome HAN, AMSleser). This enables the live capacity sensors.
+
+## When the API key or token stops working
+Home Assistant shows a re-authentication request. Enter a new API key and/or meter value token there; the token is created on Elvia's Min side under *Tilganger*. If only the token fails, the price sensors keep working meanwhile.
 
 ## Debugging
 If something is not working properly, logs might help with debugging. To turn on debug-logging add this to your `configuration.yaml`
@@ -68,7 +73,4 @@ logger:
 ```
 
 ## API limitations
-Limited to 200 calls/hour/user. The integration normally polls once every hour.
-
-## Inspiration
-https://github.com/uphillbattle/NettleieElvia
+Limited to 200 calls/hour/user. The integration makes four requests per hour (tariff, prices ahead, max hours, meter values) and retries a failed request after five minutes. Prices are re-evaluated every minute from the fetched data, so a switch to 15-minute prices needs no extra requests.

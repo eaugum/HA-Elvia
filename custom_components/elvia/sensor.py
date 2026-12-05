@@ -2,26 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.sensor import (
+    SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
 )
+from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import ElviaConfigEntry
-from .const import DOMAIN
 from .coordinator import ElviaDataUpdateCoordinator
+from .entity import ElviaEntity
 
-# The unique_id is "elvia_" + key. Keys must not change, or Home Assistant
-# creates new entities and loses the history of the old ones.
-UNIQUE_ID_PREFIX = "elvia"
 MAX_HOUR_UNIT = "kWh"
 
 PRICE_SENSORS: tuple[SensorEntityDescription, ...] = (
@@ -68,39 +68,17 @@ async def async_setup_entry(
         entities.extend(
             ElviaMaxHourSensor(coordinator, current_month, index) for index in (1, 2, 3)
         )
+    entities.extend(
+        ElviaDerivedSensor(coordinator, description)
+        for description in DERIVED_SENSORS
+        if coordinator.power_sensor is not None or not description.needs_power_sensor
+    )
 
     async_add_entities(entities)
 
 
-def device_info(coordinator: ElviaDataUpdateCoordinator) -> DeviceInfo:
-    """Describe the metering point as a device."""
-
-    info = DeviceInfo(
-        identifiers={(DOMAIN, coordinator.api.metering_point_id)},
-        configuration_url="https://www.elvia.no/logg-inn/",
-    )
-    if coordinator.meteringpoint is not None:
-        tariff_type = coordinator.meteringpoint.gridTariff.tariffType
-        info["name"] = tariff_type.title
-        info["manufacturer"] = tariff_type.companyName
-        info["model"] = tariff_type.tariffKey
-    return info
-
-
-class ElviaSensor(CoordinatorEntity[ElviaDataUpdateCoordinator], SensorEntity):
+class ElviaSensor(ElviaEntity, SensorEntity):
     """Base class for Elvia sensors."""
-
-    def __init__(
-        self,
-        coordinator: ElviaDataUpdateCoordinator,
-        description: SensorEntityDescription,
-    ) -> None:
-        """Initialize."""
-
-        super().__init__(coordinator)
-        self.entity_description = description
-        self._attr_unique_id = f"{UNIQUE_ID_PREFIX}_{description.key}"
-        self._attr_device_info = device_info(coordinator)
 
 
 class ElviaPriceSensor(ElviaSensor):
@@ -210,3 +188,139 @@ class ElviaMaxHourSensor(ElviaMaxHourBaseSensor):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return when the max hour happened."""
         return {"startTime": self._hour["startTime"], "endTime": self._hour["endTime"]}
+
+
+# --- Derived sensors ---------------------------------------------------------
+
+
+@dataclass(frozen=True, kw_only=True)
+class ElviaDerivedSensorDescription(SensorEntityDescription):
+    """A sensor computed by the coordinator rather than read from the API."""
+
+    value_fn: Callable[[ElviaDataUpdateCoordinator], StateType | Any]
+    attributes_fn: Callable[[ElviaDataUpdateCoordinator], dict[str, Any] | None] = (
+        lambda _: None
+    )
+    available_fn: Callable[[ElviaDataUpdateCoordinator], bool] = lambda _: True
+    needs_power_sensor: bool = False
+
+
+def _capacity_attributes(coordinator: ElviaDataUpdateCoordinator) -> dict[str, Any]:
+    capacity = coordinator.capacity or {}
+    extra = None
+    if capacity.get("next_step_monthly_price") is not None:
+        extra = capacity["next_step_monthly_price"] - capacity["monthly_price"]
+    attributes = {
+        "average_max_hours": capacity.get("average"),
+        "capacity_step": capacity.get("level_info"),
+        "monthly_price": capacity.get("monthly_price"),
+        "next_step_threshold": capacity.get("next_step_threshold"),
+        "next_step_extra_cost_per_month": extra,
+    }
+    live = coordinator.capacity_live(dt_util.now())
+    if live is not None:
+        attributes["used_this_hour"] = live["used"]
+        attributes["remaining_this_hour"] = live["remaining"]
+    return attributes
+
+
+def _cost_attributes(coordinator: ElviaDataUpdateCoordinator) -> dict[str, Any]:
+    cost = coordinator.month_cost or {}
+    data_until = cost.get("data_until")
+    return {
+        "energy_cost": cost.get("energy_cost"),
+        "fixed_cost": cost.get("fixed_cost"),
+        "consumption_kwh": cost.get("energy_kwh"),
+        "metered_until": data_until.isoformat() if data_until else None,
+    }
+
+
+def _live(coordinator: ElviaDataUpdateCoordinator, key: str) -> Any:
+    live = coordinator.capacity_live(dt_util.now())
+    return None if live is None else live[key]
+
+
+DERIVED_SENSORS: tuple[ElviaDerivedSensorDescription, ...] = (
+    ElviaDerivedSensorDescription(
+        key="capacity_headroom",
+        name="Capacity headroom this hour",
+        icon="mdi:gauge",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        suggested_display_precision=2,
+        value_fn=lambda c: c.capacity["headroom"] if c.capacity else None,
+        attributes_fn=_capacity_attributes,
+        available_fn=lambda c: c.capacity is not None,
+    ),
+    ElviaDerivedSensorDescription(
+        key="consumption_this_hour",
+        name="Consumption this hour",
+        icon="mdi:home-lightning-bolt",
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        suggested_display_precision=3,
+        value_fn=lambda c: _live(c, "used"),
+        attributes_fn=lambda c: {
+            "projected": _live(c, "projected"),
+            "complete_hour": _live(c, "complete"),
+        },
+        available_fn=lambda c: c.hour_energy.power is not None,
+        needs_power_sensor=True,
+    ),
+    ElviaDerivedSensorDescription(
+        key="next_price_change",
+        name="Next energy price change",
+        icon="mdi:clock-outline",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda c: c.next_price_change["time"] if c.next_price_change else None,
+        attributes_fn=lambda c: {
+            "energy_price": (c.next_price_change or {}).get("energy_price"),
+            "level": (c.next_price_change or {}).get("level"),
+        },
+        available_fn=lambda c: c.meteringpoint is not None,
+    ),
+    ElviaDerivedSensorDescription(
+        key="grid_cost_month",
+        name="Grid cost this month",
+        icon="mdi:cash",
+        native_unit_of_measurement="NOK",
+        device_class=SensorDeviceClass.MONETARY,
+        suggested_display_precision=2,
+        value_fn=lambda c: c.month_cost["cost"] if c.month_cost else None,
+        attributes_fn=_cost_attributes,
+        available_fn=lambda c: c.month_cost is not None,
+    ),
+    ElviaDerivedSensorDescription(
+        key="grid_cost_forecast",
+        name="Grid cost forecast this month",
+        icon="mdi:cash-clock",
+        native_unit_of_measurement="NOK",
+        device_class=SensorDeviceClass.MONETARY,
+        suggested_display_precision=0,
+        value_fn=lambda c: c.month_cost["forecast"] if c.month_cost else None,
+        available_fn=lambda c: c.month_cost is not None,
+    ),
+)
+
+
+class ElviaDerivedSensor(ElviaSensor):
+    """Sensor whose value is computed from several Elvia responses."""
+
+    entity_description: ElviaDerivedSensorDescription
+
+    @property
+    def available(self) -> bool:
+        """Return True when the data behind the value is available."""
+        return super().available and self.entity_description.available_fn(
+            self.coordinator
+        )
+
+    @property
+    def native_value(self) -> StateType | Any:
+        """Return the state."""
+        return self.entity_description.value_fn(self.coordinator)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return extra attributes."""
+        return self.entity_description.attributes_fn(self.coordinator)

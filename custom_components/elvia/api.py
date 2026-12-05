@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+from datetime import datetime
 from http import HTTPStatus
 from typing import Any
+from urllib.parse import urlencode
 
 import aiohttp
 
@@ -14,6 +16,7 @@ from .const import (
     API_HEADERS,
     LOGGER,
     MAX_HOURS_PATH,
+    METER_VALUES_PATH,
     METERINGPOINT_PATH,
     PING_PATH,
     SECURE_PATH,
@@ -135,9 +138,24 @@ class ElviaApiClient:
         response = await self.get(TARIFFTYPES_PATH)
         return [TariffType.from_dict(tariff) for tariff in response["tariffTypes"]]
 
-    async def tariffquery(self) -> GridTariff:
-        """Get tariff data/prices for a given tariff for a given timeperiod."""
-        return GridTariff.from_dict(await self.get(TARIFFQUERY_PATH))
+    async def tariffquery(
+        self, tariff_key: str, start: datetime, end: datetime
+    ) -> GridTariff:
+        """Get prices for a tariff between two times (any span, e.g. a month)."""
+        query = urlencode(
+            {
+                "TariffKey": tariff_key,
+                "StartTime": start.isoformat(timespec="seconds"),
+                "EndTime": end.isoformat(timespec="seconds"),
+            }
+        )
+        response = await self.get(f"{TARIFFQUERY_PATH}?{query}")
+        try:
+            return GridTariff.from_dict(response["gridTariff"])
+        except (KeyError, TypeError) as exception:
+            raise ApiClientException(
+                f"Unexpected tariffquery response: {exception!r}"
+            ) from exception
 
     async def meteringpoint(self) -> GridTariffCollection:
         """Return tariff and price level for the configured metering point."""
@@ -157,6 +175,19 @@ class ElviaApiClient:
         return await self.get(
             f"{MAX_HOURS_PATH}?meteringPointIds={self._metering_point_id}",
             headers=self.headers_with_token(),
+        )
+
+    async def metervalues(self, start: datetime, end: datetime) -> dict[str, Any]:
+        """Return consumption for the configured metering point."""
+        query = urlencode(
+            {
+                "meteringPointIds": self._metering_point_id,
+                "startTime": start.isoformat(timespec="seconds"),
+                "endTime": end.isoformat(timespec="seconds"),
+            }
+        )
+        return await self.get(
+            f"{METER_VALUES_PATH}?{query}", headers=self.headers_with_token()
         )
 
     def headers_with_api_key(self) -> dict[str, str]:

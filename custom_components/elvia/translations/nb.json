@@ -1,0 +1,42 @@
+{
+  "config": {
+    "flow_title": "Elvia",
+    "step": {
+      "user": {
+        "data": {
+          "api_key": "API-nøkkel",
+          "metering_point_id": "Målepunkt-ID",
+          "token": "Token for målerverdier"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Oppdater innlogging for Elvia",
+        "description": "Elvia avviste API-nøkkelen eller tokenet for målerverdier. Skriv inn nye. Tokenet lages på Min side under Tilganger.",
+        "data": {
+          "api_key": "API-nøkkel",
+          "token": "Token for målerverdier"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Kunne ikke koble til",
+      "invalid_auth": "Ugyldig API-nøkkel eller token",
+      "unknown": "Uventet feil"
+    },
+    "abort": {
+      "already_configured": "Dette målepunktet er allerede satt opp",
+      "reauth_successful": "Innloggingen er oppdatert"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Effektvakt i sanntid",
+        "description": "Valgfritt: velg en sensor med strømforbruket ditt nå (W eller kW), for eksempel fra en AMS-leser. Da får du forbruk denne timen og et varsel når timen er på vei mot et høyere effekttrinn.",
+        "data": {
+          "power_sensor": "Effektsensor"
+        }
+      }
+    }
+  }
+}

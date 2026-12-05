@@ -1,22 +1,42 @@
 {
-    "config": {
-        "flow_title": "Elvia Config",
-        "abort": {
-            "already_configured": "Device is already configured"
-        },
-        "error": {
-            "cannot_connect": "Failed to connect",
-            "invalid_auth": "Invalid authentication",
-            "unknown": "Unexpected error"
-        },
-        "step": {
-            "user": {
-                "data": {
-                    "api_key": "API-key",
-                    "metering_point_id": "Metering point ID",
-                    "token": "Token"
-                }
-            }
+  "config": {
+    "flow_title": "Elvia",
+    "step": {
+      "user": {
+        "data": {
+          "api_key": "API key",
+          "metering_point_id": "Metering point ID",
+          "token": "Meter value token"
         }
+      },
+      "reauth_confirm": {
+        "title": "Update Elvia credentials",
+        "description": "Elvia rejected the API key or the meter value token. Enter new ones. The token is created on Min side under Tilganger.",
+        "data": {
+          "api_key": "API key",
+          "token": "Meter value token"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect",
+      "invalid_auth": "Invalid API key or token",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "This metering point is already configured",
+      "reauth_successful": "Credentials updated"
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Live capacity tracking",
+        "description": "Optional: choose a sensor with your current power use (W or kW), e.g. from an AMS reader. It enables consumption this hour and a warning when the hour is heading for a higher capacity step.",
+        "data": {
+          "power_sensor": "Power sensor"
+        }
+      }
+    }
+  }
 }
