@@ -16,7 +16,7 @@ DATE_FORMAT = "%Y-%m-%dT%H:%M:%S"
 API_BASE: str = "https://elvia.azure-api.net"
 
 METER_VALUE_API_URL: str = f"{API_BASE}/customer/metervalues"
-MAX_HOURS_PATH = f"{METER_VALUE_API_URL}/api/v2/maxhours" # GET
+MAX_HOURS_PATH = f"{METER_VALUE_API_URL}/api/v2/maxhours"  # GET
 
 GRID_TARIFF_API_URL: str = f"{API_BASE}/grid-tariff"
 API_HEADERS = {
@@ -31,4 +31,3 @@ TARIFFQUERY_PATH = f"{GRID_TARIFF_API_URL}/digin/api/1/tariffquery"  # ?TariffKe
 METERINGPOINT_PATH = (
     f"{GRID_TARIFF_API_URL}/digin/api/1/tariffquery/meteringpointsgridtariffs"  # POST
 )
-

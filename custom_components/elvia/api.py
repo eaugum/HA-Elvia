@@ -1,45 +1,47 @@
 """Elvia library."""
 
-from http import HTTPStatus
-from typing import Any, Dict, List, Optional
+from __future__ import annotations
 
 import asyncio
-import async_timeout
-import aiohttp
+import json
 import socket
+from http import HTTPStatus
+from typing import Any
 
-from datetime import timedelta, date
+import aiohttp
 
 from .const import (
+    API_HEADERS,
     LOGGER,
+    MAX_HOURS_PATH,
+    METERINGPOINT_PATH,
     PING_PATH,
     SECURE_PATH,
-    TARIFFTYPES_PATH,
     TARIFFQUERY_PATH,
-    METERINGPOINT_PATH,
-    API_HEADERS,
-    MAX_HOURS_PATH,
+    TARIFFTYPES_PATH,
 )
-from .models import (
-    TariffType,
-    GridTariff,
-    GridTariffCollection,
-)
+from .models import GridTariff, GridTariffCollection, TariffType
+
+REQUEST_TIMEOUT = 20
 
 
 class ApiClientException(Exception):
     """Api Client Exception."""
 
 
+class ApiClientAuthException(ApiClientException):
+    """The API key or token was rejected."""
+
+
 class ElviaApiClient:
-    """Main class for handling connection with."""
+    """Client for the Elvia grid tariff and meter value APIs."""
 
     def __init__(
         self,
         api_key: str,
         metering_point_id: str,
         token: str,
-        session: Optional[aiohttp.client.ClientSession] = None,
+        session: aiohttp.ClientSession,
     ) -> None:
         """Initialize connection with Elvia."""
 
@@ -48,40 +50,46 @@ class ElviaApiClient:
         self._metering_point_id = metering_point_id
         self._token = token
 
-    async def get(self, url: str, headers) -> Any:
+    @property
+    def metering_point_id(self) -> str:
+        """Return the metering point id."""
+        return self._metering_point_id
+
+    async def get(self, url: str, headers: dict[str, str] | None = None) -> Any:
         """Get request."""
-        t = self.headers_with_api_key() if headers is None else headers
         return await self.api_wrapper(
             method="GET",
             url=url,
-            headers=t,
+            headers=self.headers_with_api_key() if headers is None else headers,
         )
 
-    async def post(self, url: str, data: dict[str, Any] = {}) -> Any:
+    async def post(self, url: str, data: dict[str, Any]) -> Any:
         """Post request."""
         return await self.api_wrapper(
-            method="POST", url=url, headers=self.headers_with_api_key(), data=data
+            method="POST",
+            url=url,
+            headers=self.headers_with_api_key(),
+            data=json.dumps(data),
         )
 
     async def api_wrapper(
         self,
         method: str,
         url: str,
-        data: dict[str, Any] = {},
-        headers: dict = {},
-    ) -> dict[str, Any] or None:
-        """Wrap request."""
+        headers: dict[str, str],
+        data: str | None = None,
+    ) -> Any:
+        """Do a request and return the decoded JSON body.
 
-        LOGGER.debug(
-            "%s-request to url=%s. data=%s. headers=%s",
-            method,
-            url,
-            data,
-            headers,
-        )
+        Raises ApiClientAuthException on 401/403 and ApiClientException on any
+        other failure, so callers never see a half-valid response.
+        """
+
+        # Headers carry the API key and token, so they are never logged.
+        LOGGER.debug("%s-request to url=%s", method, url)
 
         try:
-            async with async_timeout.timeout(20):
+            async with asyncio.timeout(REQUEST_TIMEOUT):
                 response = await self._session.request(
                     method=method,
                     url=url,
@@ -89,76 +97,72 @@ class ElviaApiClient:
                     data=data,
                 )
 
-                # LOGGER.debug("response=%s", response)
-
                 status = response.status
-                if status == HTTPStatus.OK:
-                    LOGGER.debug("Status 200 OK")
-                elif (
-                    status == HTTPStatus.UNAUTHORIZED
-                ):
-                    # TODO throw specialized exception
-                    LOGGER.debug("Status 401 Unauthorized")
-                elif status == HTTPStatus.FORBIDDEN:
-                    # TODO throw specialized exception
-                    LOGGER.debug("Status 403 Forbidden")
-                else:
-                    LOGGER.debug("Status=%s", status)
+                if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+                    raise ApiClientAuthException(
+                        f"Elvia rejected the credentials for {url} (HTTP {status})"
+                    )
+                if status != HTTPStatus.OK:
+                    body = await response.text()
+                    raise ApiClientException(
+                        f"Unexpected HTTP {status} from {url}: {body[:200]}"
+                    )
 
                 return await response.json()
 
-        except asyncio.TimeoutError as exception:
+        except ApiClientException:
+            raise
+        except TimeoutError as exception:
             raise ApiClientException(
                 f"Timeout error fetching information from {url}"
             ) from exception
-        except (KeyError, TypeError) as exception:
-            raise ApiClientException(
-                f"Error parsing information from {url} - {exception}"
-            ) from exception
-        except (aiohttp.ClientError, socket.gaierror) as exception:
+        except (aiohttp.ClientError, socket.gaierror, ValueError) as exception:
             raise ApiClientException(
                 f"Error fetching information from {url} - {exception}"
             ) from exception
-        except Exception as exception:  # pylint: disable=broad-except
-            raise ApiClientException(exception) from exception
 
     async def ping(self) -> bool:
         """Ping endpoint."""
         await self.get(PING_PATH)
         return True
 
-    async def secure(self) -> bool:
+    async def secure(self) -> Any:
         """Secure endpoint."""
         return await self.get(SECURE_PATH)
 
-    async def tarifftypes(self) -> List[TariffType]:
+    async def tarifftypes(self) -> list[TariffType]:
         """Get all available private tariff types."""
-        return (
-            TariffType.from_dict(tariffType)
-            for tariffType in await self.get(TARIFFTYPES_PATH)["tariffKey"]
-        )
+        response = await self.get(TARIFFTYPES_PATH)
+        return [TariffType.from_dict(tariff) for tariff in response["tariffTypes"]]
 
     async def tariffquery(self) -> GridTariff:
         """Get tariff data/prices for a given tariff for a given timeperiod."""
         return GridTariff.from_dict(await self.get(TARIFFQUERY_PATH))
 
     async def meteringpoint(self) -> GridTariffCollection:
-        """Returns tariff(s) and MPID(s) for the MPIDs(MeteringpointId/Målepunkt-Id) given as input."""
+        """Return tariff and price level for the configured metering point."""
         response = await self.post(
             METERINGPOINT_PATH,
-            '{ "range": "today", "meteringPointIds": [ "' + str(self._metering_point_id) + '" ] }',
+            {"range": "today", "meteringPointIds": [str(self._metering_point_id)]},
         )
-        for collection in response["gridTariffCollections"]:
-            return GridTariffCollection.from_dict(collection)
+        try:
+            return GridTariffCollection.from_dict(response["gridTariffCollections"][0])
+        except (KeyError, IndexError, TypeError) as exception:
+            raise ApiClientException(
+                f"Unexpected meteringpoint response: {exception!r}"
+            ) from exception
 
-    async def maxhours(self):
-        return await self.get(f"{MAX_HOURS_PATH}?meteringPointIds={str(self._metering_point_id)}", headers=self.headers_with_token())
+    async def maxhours(self) -> dict[str, Any]:
+        """Return the max hours for the configured metering point."""
+        return await self.get(
+            f"{MAX_HOURS_PATH}?meteringPointIds={self._metering_point_id}",
+            headers=self.headers_with_token(),
+        )
 
-    def headers_with_api_key(self) -> Dict[str, str]:
+    def headers_with_api_key(self) -> dict[str, str]:
         """Get headers with api_key added."""
-        assert self._api_key is not None
-        return {**API_HEADERS, **{"X-API-Key": f"{self._api_key}"}}
+        return {**API_HEADERS, "X-API-Key": self._api_key}
 
-    def headers_with_token(self) -> Dict[str, str]:
-        assert self._token is not None
-        return {**API_HEADERS, **{"Authorization": f"Bearer {self._token}"}}
+    def headers_with_token(self) -> dict[str, str]:
+        """Get headers with the meter value token added."""
+        return {**API_HEADERS, "Authorization": f"Bearer {self._token}"}

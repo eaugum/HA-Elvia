@@ -1,195 +1,128 @@
 """Elvia data coordinator."""
 
+from __future__ import annotations
+
+from datetime import datetime, timedelta
 from typing import Any
 
-from time import localtime
-from datetime import timedelta, datetime
-
-from aiohttp.client_exceptions import ClientConnectorError
-from voluptuous.error import Error
-
-from homeassistant.const import STATE_UNKNOWN
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
-from .api import ElviaApiClient
+from .api import ApiClientAuthException, ApiClientException, ElviaApiClient
 from .const import DOMAIN, LOGGER
-from .models import EnergyPrice, GridTariffCollection, HourPrice, PriceLevel, TariffType
+from .models import GridTariffCollection
+from .tariff import MONTHS, current_prices, daily_tariff, empty_month, map_max_hours
 
 
-class ElviaDataUpdateCoordinator(DataUpdateCoordinator):
-    """Class to manage fetching from Elvia data API."""
+class ElviaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Fetch Elvia data once per hour, retrying every minute until it succeeds."""
 
-    last_hour_fetched: int or None = None
-
-    tariffType: TariffType or None = None
-
-    energy_price: float or None = None
-    fixed_price_hourly: float or None = None
-    fixed_price_level_info: str or None = None
-    fixed_price_level: int or None = None
-
-    tariff_prices: Any or None = None
-
-    maxhours: Any or None = None
-    mapped_maxhours: Any or None = None
-    meteringpoint: GridTariffCollection
-
+    config_entry: ConfigEntry
 
     def __init__(
         self,
         hass: HomeAssistant,
+        entry: ConfigEntry,
         api: ElviaApiClient,
-        tariffType: TariffType,
     ) -> None:
         """Initialize."""
 
         self.api = api
-        self.device_info = tariffType
 
-        self._attr_device_info = DeviceInfo(
-            name=self.device_info.title,
-            manufacturer=self.device_info.companyName,
-            model=self.device_info.tariffKey,
-            identifiers={(DOMAIN, self.api._metering_point_id)},
-            configuration_url="https://www.elvia.no/logg-inn/",
-        )
+        self.meteringpoint: GridTariffCollection | None = None
+        self.energy_price: float | None = None
+        self.fixed_price_hourly: float | None = None
+        self.fixed_price_level_info: str | None = None
+        self.fixed_price_level: float | None = None
+        self.tariff_prices: list[dict[str, Any]] = []
+
+        self.maxhours: dict[str, Any] | None = None
+        self.mapped_maxhours: dict[str, dict[str, Any]] = {
+            month: empty_month() for month in MONTHS
+        }
+        # False while the last max hours request failed, so those sensors
+        # show as unavailable instead of silently keeping old values.
+        self.maxhours_available = False
+
+        # Start of the hour each part was last fetched successfully.
+        self._prices_hour: datetime | None = None
+        self._maxhours_hour: datetime | None = None
+        self._maxhours_warned_hour: datetime | None = None
 
         super().__init__(
             hass,
             LOGGER,
+            config_entry=entry,
             name=DOMAIN,
             update_interval=timedelta(minutes=1),
         )
 
-    async def _async_update_data(self) -> GridTariffCollection:
-        """Update data via library."""
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Fetch whatever has not been fetched successfully this hour."""
 
-        # Only update values once every hour, at the start of the hour.
-        current_hour = datetime.now().time().hour
-        if current_hour == self.last_hour_fetched:
-            return
-        else:
-            self.last_hour_fetched = current_hour
+        now = dt_util.now()
+        hour = now.replace(minute=0, second=0, microsecond=0)
+
+        if self._prices_hour != hour:
+            await self._update_prices(now)
+            self._prices_hour = hour
+
+        if self._maxhours_hour != hour:
+            if await self._update_maxhours(hour):
+                self._maxhours_hour = hour
+
+        return {"meteringpoint": self.meteringpoint, "maxhours": self.maxhours}
+
+    async def _update_prices(self, now: datetime) -> None:
+        """Fetch tariff prices; raise UpdateFailed so the next minute retries."""
 
         try:
-            self.meteringpoint = await self.api.meteringpoint()
-            self.maxhours = await self.api.maxhours()
+            meteringpoint = await self.api.meteringpoint()
+            prices = current_prices(meteringpoint, now)
+            tariff_prices = daily_tariff(meteringpoint)
+        except ApiClientAuthException as error:
+            raise UpdateFailed(
+                f"{error}. Check the API key in the Elvia integration."
+            ) from error
+        except ApiClientException as error:
+            raise UpdateFailed(f"Error fetching tariff: {error}") from error
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise UpdateFailed(f"Unexpected tariff data: {error!r}") from error
 
-            await self.map_meteringpoint_values(self.meteringpoint)
-            await self.map_maxhour_values(self.maxhours)
+        if prices["energy_price"] is None:
+            LOGGER.warning("Elvia tariff has no price for %s", now.isoformat())
 
-            return {
-                'meteringpoint': self.meteringpoint,
-                'maxhours': self.maxhours,
-            }
-        except (Error, ClientConnectorError) as error:
-            LOGGER.error("Update error %s", error)
-            raise UpdateFailed(error) from error
+        self.meteringpoint = meteringpoint
+        self.tariff_prices = tariff_prices
+        self.energy_price = prices["energy_price"]
+        self.fixed_price_hourly = prices["fixed_price_hourly"]
+        self.fixed_price_level_info = prices["fixed_price_level_info"]
+        self.fixed_price_level = prices["fixed_price_level"]
 
-    def getMonth(self, object, index):
+    async def _update_maxhours(self, hour: datetime) -> bool:
+        """Fetch max hours. A failure here leaves the price sensors working."""
+
         try:
-            return {
-                "value": object['maxHours'][index]['value'],
-                "startTime": object['maxHours'][index]['startTime'],
-                "endTime": object['maxHours'][index]['endTime'],
-                "uom": object['maxHours'][index]['uom'],
-            }
-        except IndexError:
-            LOGGER.debug("Maxhour not found for day %s in month", index)
-            return {
-                "value": 0,
-                "startTime": STATE_UNKNOWN,
-                "endTime": STATE_UNKNOWN,
-                "uom": "",
-            }
+            maxhours = await self.api.maxhours()
+            mapped = map_max_hours(maxhours)
+        except (ApiClientException, AttributeError, KeyError, TypeError) as error:
+            self.maxhours_available = False
+            hint = (
+                " Check the meter value token in the Elvia integration."
+                if isinstance(error, ApiClientAuthException)
+                else ""
+            )
+            # Retried every minute; warn once per hour to keep the log readable.
+            if self._maxhours_warned_hour != hour:
+                LOGGER.warning("Error fetching Elvia max hours: %s.%s", error, hint)
+                self._maxhours_warned_hour = hour
+            else:
+                LOGGER.debug("Error fetching Elvia max hours: %s", error)
+            return False
 
-    async def map_maxhour_values(self, data) -> None:
-
-        self.mapped_maxhours = {}
-
-        for aggregateMonth in data['meteringpoints'][0]['maxHoursAggregate']:
-            month = "current_month" if aggregateMonth['noOfMonthsBack'] == 0 else "previous_month"
-            self.mapped_maxhours[month] = {
-                "1": self.getMonth(aggregateMonth, 2),
-                "2": self.getMonth(aggregateMonth, 1),
-                "3": self.getMonth(aggregateMonth, 0),
-                "average": aggregateMonth['averageValue'],
-                "uom": aggregateMonth['uom']
-            }
-
-    async def map_meteringpoint_values(self, data) -> None:
-        """Map values."""
-
-        current_datetime = datetime.now()
-
-        zoneadjust = "+02:00" if localtime().tm_isdst > 0 else "+01:00"
-
-        pretty_now = (
-            str(current_datetime.year)
-            + "-"
-            + str(current_datetime.month).zfill(2)
-            + "-"
-            + str(current_datetime.day).zfill(2)
-            + "T"
-            + str(current_datetime.hour).zfill(2)
-            + ":"
-            + str(current_datetime.minute).zfill(2)
-            + ":"
-            + str(current_datetime.second).zfill(2)
-            + zoneadjust
-        )
-
-        today_string = (
-            str(current_datetime.year)
-            + "-"
-            + str(current_datetime.month).zfill(2)
-            + "-"
-            + str(current_datetime.day).zfill(2)
-        )
-
-        self.tariffType = data.gridTariff.tariffType
-
-        tariff_price = data.gridTariff.tariffPrice
-
-        first_metering_point = next(data.meteringPointsAndPriceLevels)
-        fixed_price_level_id = first_metering_point.currentFixedPriceLevel.levelId
-
-        self.tariff_prices = []
-
-        for hour in tariff_price.hours:
-            start_time = hour.startTime
-            end_time = hour.expiredAt
-            value = hour.energyPrice.total
-
-            self.tariff_prices.append({
-                "startTime": start_time,
-                "endTime": end_time,
-                "total": value,
-            })
-
-            if start_time[0:10] == today_string:
-                if (pretty_now >= start_time) and (pretty_now < end_time):
-                    variable_price_per_hour = value
-                    for_loop_break = False
-
-                    for fixed_price_element in tariff_price.priceInfo.fixedPrices:
-                        if hour.fixedPrice.id == fixed_price_element.id:
-                            for price_levels_element in fixed_price_element.priceLevels:
-
-                                if price_levels_element.id == fixed_price_level_id:
-                                    hour_prices = next(price_levels_element.hourPrices)
-                                    fixed_price_per_hour = hour_prices.total
-                                    fixed_price_level_info = (
-                                        price_levels_element.levelInfo
-                                    )
-                                    fixed_price = price_levels_element.monthlyTotal
-                                    for_loop_break = True
-                                    break
-                            if for_loop_break is True:
-                                self.energy_price = variable_price_per_hour
-                                self.fixed_price_hourly = fixed_price_per_hour
-                                self.fixed_price_level_info = fixed_price_level_info
-                                self.fixed_price_level = fixed_price
-                                break
+        self.maxhours = maxhours
+        self.mapped_maxhours = mapped
+        self.maxhours_available = True
+        return True

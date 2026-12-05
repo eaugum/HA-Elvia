@@ -6,6 +6,7 @@ import attr
 
 from .const import LOGGER
 
+
 @attr.s(auto_attribs=True)
 class FixedPriceConfiguration:
 
@@ -15,7 +16,7 @@ class FixedPriceConfiguration:
     allDaysPerMonth: bool
     maxhoursPerMonth: float
     months: float
-    #additionalProperties
+    # additionalProperties
 
     def to_json(self):
         return "FixedPriceConfiguration"
@@ -34,6 +35,7 @@ class FixedPriceConfiguration:
             maxhoursPerMonth=float(data["maxhoursPerMonth"]),
             months=float(data["months"]),
         )
+
 
 @attr.s(auto_attribs=True)
 class TariffType:
@@ -71,11 +73,14 @@ class TariffType:
             lastUpdated=data["lastUpdated"],
             usePublicHolidayPrices=bool(data["usePublicHolidayPrices"]),
             useWeekendPrices=bool(data["useWeekendPrices"]),
-            fixedPriceConfiguration=FixedPriceConfiguration.from_dict(data["fixedPriceConfiguration"]),
+            fixedPriceConfiguration=FixedPriceConfiguration.from_dict(
+                data["fixedPriceConfiguration"]
+            ),
             powerPriceConfiguration=data["powerPriceConfiguration"],
             resolution=float(data["resolution"]),
             description=data["description"],
         )
+
 
 @attr.s(auto_attribs=True)
 class HourPrice:
@@ -100,6 +105,7 @@ class HourPrice:
             total=float(data["total"]),
             totalExVat=float(data["totalExVat"]),
         )
+
 
 @attr.s(auto_attribs=True)
 class PriceLevel:
@@ -141,11 +147,12 @@ class PriceLevel:
             monthlyExTaxes=float(data["monthlyExTaxes"]),
             monthlyTaxes=float(data["monthlyTaxes"]),
             monthlyUnitOfMeasure=data["monthlyUnitOfMeasure"],
-            hourPrices=(HourPrice.from_dict(price) for price in data["hourPrices"]),
+            hourPrices=[HourPrice.from_dict(price) for price in data["hourPrices"]],
             levelInfo=data["levelInfo"],
             currency=data["currency"],
             monetaryUnitOfMeasure=data["monetaryUnitOfMeasure"],
         )
+
 
 @attr.s(auto_attribs=True)
 class FixedPrice:
@@ -168,8 +175,9 @@ class FixedPrice:
             id=data["id"],
             startDate=data["startDate"],
             endDate=data["endDate"],
-            priceLevels=(PriceLevel.from_dict(price) for price in data["priceLevels"]),
+            priceLevels=[PriceLevel.from_dict(price) for price in data["priceLevels"]],
         )
+
 
 @attr.s(auto_attribs=True)
 class EnergyPrice:
@@ -209,6 +217,7 @@ class EnergyPrice:
             monetaryUnitOfMeasure=data["monetaryUnitOfMeasure"],
         )
 
+
 @attr.s(auto_attribs=True)
 class FixedPriceHour:
 
@@ -228,6 +237,7 @@ class FixedPriceHour:
             id=data["id"],
             hourId=data["hourId"],
         )
+
 
 @attr.s(auto_attribs=True)
 class EnergyPriceHour:
@@ -251,10 +261,11 @@ class EnergyPriceHour:
             totalExVat=float(data["totalExVat"]),
         )
 
+
 @attr.s(auto_attribs=True)
 class PriceInfo:
 
-    #powerPrices: None
+    # powerPrices: None
     fixedPrices: List[FixedPrice]
     energyPrices: List[EnergyPrice]
 
@@ -268,9 +279,12 @@ class PriceInfo:
         LOGGER.debug("PriceInfo=%s", data)
 
         return PriceInfo(
-            fixedPrices=(FixedPrice.from_dict(price) for price in data["fixedPrices"]),
-            energyPrices=(EnergyPrice.from_dict(price) for price in data["energyPrices"]),
+            fixedPrices=[FixedPrice.from_dict(price) for price in data["fixedPrices"]],
+            energyPrices=[
+                EnergyPrice.from_dict(price) for price in data["energyPrices"]
+            ],
         )
+
 
 @attr.s(auto_attribs=True)
 class Hour:
@@ -302,6 +316,7 @@ class Hour:
             energyPrice=EnergyPriceHour.from_dict(data["energyPrice"]),
         )
 
+
 @attr.s(auto_attribs=True)
 class TariffPrice:
 
@@ -318,9 +333,10 @@ class TariffPrice:
         LOGGER.debug("TariffPrice=%s", data)
 
         return TariffPrice(
-            hours=(Hour.from_dict(hour) for hour in data["hours"]),
+            hours=[Hour.from_dict(hour) for hour in data["hours"]],
             priceInfo=PriceInfo.from_dict(data["priceInfo"]),
         )
+
 
 @attr.s(auto_attribs=True)
 class GridTariff:
@@ -342,6 +358,7 @@ class GridTariff:
             tariffPrice=(TariffPrice.from_dict(data["tariffPrice"])),
         )
 
+
 @attr.s(auto_attribs=True)
 class CurrentFixedPriceLevel:
 
@@ -361,6 +378,7 @@ class CurrentFixedPriceLevel:
             id=data["id"],
             levelId=data["levelId"],
         )
+
 
 @attr.s(auto_attribs=True)
 class MeteringPoints:
@@ -384,6 +402,7 @@ class MeteringPoints:
             lastUpdated=data["lastUpdated"],
         )
 
+
 @attr.s(auto_attribs=True)
 class MeteringPointsAndPriceLevels:
 
@@ -400,9 +419,15 @@ class MeteringPointsAndPriceLevels:
         LOGGER.debug("MeteringPointsAndPriceLevels=%s", data)
 
         return MeteringPointsAndPriceLevels(
-            currentFixedPriceLevel=CurrentFixedPriceLevel.from_dict(data["currentFixedPriceLevel"]),
-            meteringPoints=(MeteringPoints.from_dict(meteringpoint) for meteringpoint in data["meteringPoints"]),
+            currentFixedPriceLevel=CurrentFixedPriceLevel.from_dict(
+                data["currentFixedPriceLevel"]
+            ),
+            meteringPoints=[
+                MeteringPoints.from_dict(meteringpoint)
+                for meteringpoint in data["meteringPoints"]
+            ],
         )
+
 
 @attr.s(auto_attribs=True)
 class GridTariffCollection:
@@ -421,30 +446,33 @@ class GridTariffCollection:
 
         return GridTariffCollection(
             gridTariff=(GridTariff.from_dict(data["gridTariff"])),
-            meteringPointsAndPriceLevels=(MeteringPointsAndPriceLevels.from_dict(meteringpointandpricelevel) for meteringpointandpricelevel in data["meteringPointsAndPriceLevels"]),
+            meteringPointsAndPriceLevels=[
+                MeteringPointsAndPriceLevels.from_dict(meteringpointandpricelevel)
+                for meteringpointandpricelevel in data["meteringPointsAndPriceLevels"]
+            ],
         )
 
 
-#@attr.s(auto_attribs=True)
-#class MaxHours:
+# @attr.s(auto_attribs=True)
+# class MaxHours:
 
-    # meteringspoints[]
-        # meteringPointId
-        # customerContract
-            # startDate
-            # endDate
-        # maxHoursCalculatedTime
-        # maxHoursFromTime
-        # maxHoursToTime
-        # maxHoursAggregate[]
-            # averageValue
-            # maxHours[]
-                # startTime
-                # endTime
-                # value
-                # uom
-                # noOfMonthsBack
-                # production
-                # verified
-            # uom
-            # noOfMonthsBack
+# meteringspoints[]
+# meteringPointId
+# customerContract
+# startDate
+# endDate
+# maxHoursCalculatedTime
+# maxHoursFromTime
+# maxHoursToTime
+# maxHoursAggregate[]
+# averageValue
+# maxHours[]
+# startTime
+# endTime
+# value
+# uom
+# noOfMonthsBack
+# production
+# verified
+# uom
+# noOfMonthsBack

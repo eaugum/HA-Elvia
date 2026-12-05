@@ -1,24 +1,30 @@
 """Sensor file for Elvia."""
 
-from typing import Any, cast
+from __future__ import annotations
 
-from datetime import datetime
+from typing import Any
 
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.components.sensor import (
     SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, LOGGER
+from . import ElviaConfigEntry
+from .const import DOMAIN
 from .coordinator import ElviaDataUpdateCoordinator
 
-FIXED_PRICE_SENSORS: tuple[SensorEntityDescription, ...] = (
+# The unique_id is "elvia_" + key. Keys must not change, or Home Assistant
+# creates new entities and loses the history of the old ones.
+UNIQUE_ID_PREFIX = "elvia"
+MAX_HOUR_UNIT = "kWh"
+
+PRICE_SENSORS: tuple[SensorEntityDescription, ...] = (
     SensorEntityDescription(
         key="fixed_price_hourly",
         name="Fixed price hourly",
@@ -35,9 +41,6 @@ FIXED_PRICE_SENSORS: tuple[SensorEntityDescription, ...] = (
         name="Fixed price monthly level",
         native_unit_of_measurement="NOK/month",
     ),
-)
-
-ENERGY_PRICE_SENSORS: tuple[SensorEntityDescription, ...] = (
     SensorEntityDescription(
         key="energy_price",
         name="Energy price",
@@ -50,103 +53,89 @@ ENERGY_PRICE_SENSORS: tuple[SensorEntityDescription, ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ElviaConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Add sensor entities from a config_entry."""
 
-    coordinator: ElviaDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = entry.runtime_data
 
-    async_add_entities(
-        ElviaCoordinatorSensor(coordinator, description, "elvia")
-        for description in FIXED_PRICE_SENSORS
+    entities: list[ElviaSensor] = [
+        ElviaPriceSensor(coordinator, description) for description in PRICE_SENSORS
+    ]
+    for current_month in (True, False):
+        entities.append(ElviaMaxHourAverageSensor(coordinator, current_month))
+        entities.extend(
+            ElviaMaxHourSensor(coordinator, current_month, index) for index in (1, 2, 3)
+        )
+
+    async_add_entities(entities)
+
+
+def device_info(coordinator: ElviaDataUpdateCoordinator) -> DeviceInfo:
+    """Describe the metering point as a device."""
+
+    info = DeviceInfo(
+        identifiers={(DOMAIN, coordinator.api.metering_point_id)},
+        configuration_url="https://www.elvia.no/logg-inn/",
     )
-
-    async_add_entities(
-        ElviaEnergySensor(coordinator, description, "elvia")
-        for description in ENERGY_PRICE_SENSORS
-    )
-
-    async_add_entities(
-        [
-            ElviaMaxHourAverageSensor(coordinator, True),
-            ElviaMaxHourAverageSensor(coordinator, False),
-            ElviaMaxHourSensor(coordinator, True, 1),
-            ElviaMaxHourSensor(coordinator, True, 2),
-            ElviaMaxHourSensor(coordinator, True, 3),
-            ElviaMaxHourSensor(coordinator, False, 1),
-            ElviaMaxHourSensor(coordinator, False, 2),
-            ElviaMaxHourSensor(coordinator, False, 3),
-        ]
-    )
+    if coordinator.meteringpoint is not None:
+        tariff_type = coordinator.meteringpoint.gridTariff.tariffType
+        info["name"] = tariff_type.title
+        info["manufacturer"] = tariff_type.companyName
+        info["model"] = tariff_type.tariffKey
+    return info
 
 
-class ElviaSensor(CoordinatorEntity, SensorEntity):
-    """Define a Elvia entity."""
-
-    coordinator: ElviaDataUpdateCoordinator
-    sensor_data: Any
-    attribute: str
+class ElviaSensor(CoordinatorEntity[ElviaDataUpdateCoordinator], SensorEntity):
+    """Base class for Elvia sensors."""
 
     def __init__(
         self,
         coordinator: ElviaDataUpdateCoordinator,
         description: SensorEntityDescription,
-        key_prefix: str,
     ) -> None:
         """Initialize."""
 
-        new_key = f"{key_prefix}_{description.key}"
-        new_description = SensorEntityDescription(
-            key=new_key,
-            name=description.name,
-            icon=description.icon,
-            native_unit_of_measurement=description.native_unit_of_measurement,
-            state_class=description.state_class,
-        )
-
         super().__init__(coordinator)
-        self.coordinator = coordinator
-        self.entity_description = new_description
-        self.attribute = description.key
-        self._attr_unique_id = f"{new_key}"
-        self._attr_device_info = coordinator._attr_device_info
-        self.update_from_data()
+        self.entity_description = description
+        self._attr_unique_id = f"{UNIQUE_ID_PREFIX}_{description.key}"
+        self._attr_device_info = device_info(coordinator)
+
+
+class ElviaPriceSensor(ElviaSensor):
+    """A price read from the coordinator attribute named by the key."""
 
     @property
     def native_value(self) -> StateType:
         """Return the state."""
-        return cast(StateType, self.sensor_data)
-
-    def update_from_data(self) -> None:
-        self.sensor_data = "unknown"
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        self.update_from_data()
-        super()._handle_coordinator_update()
-
-
-class ElviaCoordinatorSensor(ElviaSensor):
-    """Define a ElviaTariffTypeSensor entity."""
-
-    def update_from_data(self) -> None:
-        self.sensor_data = self.coordinator.__getattribute__(self.attribute)
-
-
-class ElviaEnergySensor(ElviaSensor):
-    """Define a ElviaTariffTypeSensor entity."""
-
-    def update_from_data(self) -> None:
-        self.sensor_data = self.coordinator.__getattribute__(self.attribute)
+        return getattr(self.coordinator, self.entity_description.key)
 
     @property
-    def extra_state_attributes(self):
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return the whole day's tariff on the energy price sensor."""
+        if self.entity_description.key != "energy_price":
+            return None
         return {"daily_tariff": self.coordinator.tariff_prices}
 
 
-class ElviaMaxHourAverageSensor(ElviaSensor):
-    """Define a ElviaMaxHourSensor entity."""
+class ElviaMaxHourBaseSensor(ElviaSensor):
+    """Shared behaviour for the max hour sensors."""
+
+    month: str
+
+    @property
+    def available(self) -> bool:
+        """Unavailable while max hours cannot be fetched."""
+        return super().available and self.coordinator.maxhours_available
+
+    @property
+    def _month_data(self) -> dict[str, Any]:
+        return self.coordinator.mapped_maxhours[self.month]
+
+
+class ElviaMaxHourAverageSensor(ElviaMaxHourBaseSensor):
+    """Average of the three max hours in a month."""
 
     def __init__(
         self,
@@ -157,58 +146,67 @@ class ElviaMaxHourAverageSensor(ElviaSensor):
 
         self.month = "current_month" if current_month else "previous_month"
         month_str = "current month" if current_month else "previous month"
-        description = SensorEntityDescription(
-            key=f"average_max_hours{self.month}",
-            name=f"Average max hours {month_str}",
-            state_class=SensorStateClass.MEASUREMENT,
+        super().__init__(
+            coordinator,
+            SensorEntityDescription(
+                # No underscore before the month: kept for existing unique_ids.
+                key=f"average_max_hours{self.month}",
+                name=f"Average max hours {month_str}",
+                icon="mdi:lightning-bolt",
+                state_class=SensorStateClass.MEASUREMENT,
+            ),
         )
-        super().__init__(coordinator, description, "elvia")
 
     @property
-    def native_unit_of_measurement(self) -> str | None:
-        return self.coordinator.mapped_maxhours[self.month]["uom"]
+    def native_value(self) -> StateType:
+        """Return the state."""
+        return self._month_data["average"]
 
-    def update_from_data(self) -> None:
-        self.sensor_data = self.coordinator.mapped_maxhours[self.month]["average"]
+    @property
+    def native_unit_of_measurement(self) -> str:
+        """Return the unit reported by Elvia."""
+        return self._month_data["uom"] or MAX_HOUR_UNIT
 
 
-class ElviaMaxHourSensor(ElviaSensor):
-    """Define a ElviaMaxHourSensor entity."""
+class ElviaMaxHourSensor(ElviaMaxHourBaseSensor):
+    """One of the three max hours in a month; 1 is the highest."""
 
     def __init__(
         self,
         coordinator: ElviaDataUpdateCoordinator,
         current_month: bool,
-        sensor_index: int,
+        index: int,
     ) -> None:
         """Initialize."""
 
-        self.sensor_index = str(sensor_index)
+        self.index = str(index)
         self.month = "current_month" if current_month else "previous_month"
         month_str = "current month" if current_month else "previous month"
-        description = SensorEntityDescription(
-            key=f"max_hour_{self.month}_{sensor_index}",
-            name=f"Max hour {sensor_index} {month_str}",
-            state_class=SensorStateClass.MEASUREMENT,
+        super().__init__(
+            coordinator,
+            SensorEntityDescription(
+                key=f"max_hour_{self.month}_{index}",
+                name=f"Max hour {index} {month_str}",
+                icon="mdi:lightning-bolt",
+                state_class=SensorStateClass.MEASUREMENT,
+            ),
         )
-        super().__init__(coordinator, description, "elvia")
-
-    def update_from_data(self) -> None:
-        self.sensor_data = self.coordinator.mapped_maxhours[self.month][
-            self.sensor_index
-        ]["value"]
 
     @property
-    def native_unit_of_measurement(self) -> str | None:
-        return self.coordinator.mapped_maxhours[self.month][self.sensor_index]["uom"]
+    def _hour(self) -> dict[str, Any]:
+        return self._month_data[self.index]
 
     @property
-    def extra_state_attributes(self):
-        return {
-            "startTime": self.coordinator.mapped_maxhours[self.month][
-                self.sensor_index
-            ]["startTime"],
-            "endTime": self.coordinator.mapped_maxhours[self.month][self.sensor_index][
-                "endTime"
-            ],
-        }
+    def native_value(self) -> StateType:
+        """Return the state."""
+        return self._hour["value"]
+
+    @property
+    def native_unit_of_measurement(self) -> str:
+        """Return the unit reported by Elvia."""
+        return self._hour["uom"] or MAX_HOUR_UNIT
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return when the max hour happened."""
+        return {"startTime": self._hour["startTime"], "endTime": self._hour["endTime"]}
