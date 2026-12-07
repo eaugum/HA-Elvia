@@ -28,7 +28,9 @@ from .tariff import (
     energy_level,
     interval_at,
     map_max_hours,
+    maxhours_regression,
     meter_series,
+    metervalues_regression,
     month_cost,
     next_price_change,
 )
@@ -36,9 +38,16 @@ from .tariff import (
 # Wait this long before trying a failed request again. Four requests retried
 # every 5 minutes stay well under Elvia's limit of 200 calls per hour.
 RETRY_DELAY = timedelta(minutes=5)
+# A response that goes back in time is rejected for at most this long. If
+# Elvia keeps sending it, it is a real correction and is taken in.
+MAX_REJECT_PERIOD = timedelta(hours=3)
 # How far ahead to fetch prices, so the next price change is found even
 # across a weekend.
 PRICES_AHEAD = timedelta(days=3)
+
+
+class _StaleResponse(Exception):
+    """A response older than the data already held."""
 
 
 class _Fetch:
@@ -50,6 +59,10 @@ class _Fetch:
         self.warned_hour: datetime | None = None
         # True while the last attempt succeeded.
         self.ok = False
+        # Responses rejected for going back in time.
+        self.rejected_count = 0
+        self.last_rejected: dict[str, Any] | None = None
+        self.first_rejected: datetime | None = None
 
     def due(self, now: datetime) -> bool:
         return self.next_attempt is None or now >= self.next_attempt
@@ -57,6 +70,40 @@ class _Fetch:
     def succeeded(self, hour: datetime) -> None:
         self.next_attempt = hour + timedelta(hours=1)
         self.ok = True
+        self.first_rejected = None
+
+    def check(self, reason: str | None, now: datetime) -> None:
+        """Raise _StaleResponse for a response that goes back in time.
+
+        After MAX_REJECT_PERIOD of the same story the response is accepted.
+        """
+        if reason is None:
+            return
+        if (
+            self.first_rejected is not None
+            and now - self.first_rejected >= MAX_REJECT_PERIOD
+        ):
+            LOGGER.warning(
+                "Accepting Elvia %s after rejecting it since %s: %s",
+                self.name,
+                self.first_rejected.isoformat(),
+                reason,
+            )
+            return
+        raise _StaleResponse(reason)
+
+    def rejected(self, now: datetime, hour: datetime, reason: _StaleResponse) -> None:
+        """Keep the previous data, which stays available, and retry soon."""
+        self.next_attempt = now + RETRY_DELAY
+        if self.first_rejected is None:
+            self.first_rejected = now
+        self.rejected_count += 1
+        self.last_rejected = {"time": now.isoformat(), "reason": str(reason)}
+        if self.warned_hour != hour:
+            LOGGER.warning("Ignoring stale Elvia %s: %s", self.name, reason)
+            self.warned_hour = hour
+        else:
+            LOGGER.debug("Ignoring stale Elvia %s: %s", self.name, reason)
 
     def failed(self, now: datetime, hour: datetime, error: Exception) -> None:
         self.next_attempt = now + RETRY_DELAY
@@ -87,6 +134,8 @@ class ElviaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.meteringpoint: GridTariffCollection | None = None
         self.maxhours: dict[str, Any] | None = None
         self.metervalues: dict[str, Any] | None = None
+        # Start of the month self.metervalues was fetched for.
+        self._metervalues_month: datetime | None = None
         self.tariff_window: TariffPrice | None = None
 
         # Values derived every minute, so prices follow the tariff's own
@@ -132,6 +181,21 @@ class ElviaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self._fetch_metervalues.ok
 
     @property
+    def rejected(self) -> dict[str, dict[str, Any]]:
+        """Return how often responses were rejected for going back in time."""
+        return {
+            key: {
+                "count": fetch.rejected_count,
+                "time": (fetch.last_rejected or {}).get("time"),
+                "reason": (fetch.last_rejected or {}).get("reason"),
+            }
+            for key, fetch in (
+                ("maxhours", self._fetch_maxhours),
+                ("metervalues", self._fetch_metervalues),
+            )
+        }
+
+    @property
     def tariff_window_available(self) -> bool:
         """Return True while the month's tariff is being fetched successfully."""
         return self._fetch_tariff_window.ok
@@ -148,7 +212,7 @@ class ElviaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._update_prices(hour)
 
         await self._optional_fetch(
-            self._fetch_maxhours, self._update_maxhours, now, hour
+            self._fetch_maxhours, lambda: self._update_maxhours(now), now, hour
         )
         await self._optional_fetch(
             self._fetch_metervalues, lambda: self._update_metervalues(now), now, hour
@@ -191,6 +255,8 @@ class ElviaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         try:
             await update()
+        except _StaleResponse as error:
+            fetch.rejected(now, hour, error)
         except ApiClientAuthException as error:
             fetch.failed(now, hour, error)
             self._start_token_reauth()
@@ -205,14 +271,25 @@ class ElviaDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._token_reauth_started = True
             self.config_entry.async_start_reauth(self.hass)
 
-    async def _update_maxhours(self) -> None:
+    async def _update_maxhours(self, now: datetime) -> None:
         maxhours = await self.api.maxhours()
+        self._fetch_maxhours.check(maxhours_regression(self.maxhours, maxhours), now)
         self.mapped_maxhours = map_max_hours(maxhours)
         self.maxhours = maxhours
 
     async def _update_metervalues(self, now: datetime) -> None:
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        self.metervalues = await self.api.metervalues(month_start, now)
+        metervalues = await self.api.metervalues(month_start, now)
+        # Only compare within a month; a new month starts from nothing.
+        if self.metervalues is not None and self._metervalues_month == month_start:
+            self._fetch_metervalues.check(
+                metervalues_regression(
+                    meter_series(self.metervalues), meter_series(metervalues)
+                ),
+                now,
+            )
+        self.metervalues = metervalues
+        self._metervalues_month = month_start
 
     async def _update_tariff_window(self, now: datetime) -> None:
         if self.meteringpoint is None:

@@ -13,6 +13,7 @@ from homeassistant.util import dt as dt_util
 
 from . import ElviaConfigEntry
 from .const import CONF_METERING_POINT_ID, CONF_TOKEN
+from .tariff import meter_series, series_until
 
 TO_REDACT = {
     CONF_API_KEY,
@@ -30,6 +31,11 @@ async def async_get_config_entry_diagnostics(
 
     coordinator = entry.runtime_data
     meteringpoint = coordinator.meteringpoint
+    metervalues_until = (
+        series_until(meter_series(coordinator.metervalues))
+        if coordinator.metervalues
+        else None
+    )
 
     return async_redact_data(
         {
@@ -41,6 +47,8 @@ async def async_get_config_entry_diagnostics(
                 "metervalues": coordinator.metervalues_available,
                 "tariff_window": coordinator.tariff_window_available,
             },
+            # Responses kept out for going back in time (see coordinator).
+            "rejected": coordinator.rejected,
             "current": {
                 "energy_price": coordinator.energy_price,
                 "energy_level": coordinator.energy_level,
@@ -59,6 +67,11 @@ async def async_get_config_entry_diagnostics(
                 ((coordinator.metervalues or {}).get("meteringpoints") or [{}])[0]
                 .get("metervalue", {})
                 .get("timeSeries", [])
+            ),
+            "metervalues_until": (
+                dt_util.as_local(metervalues_until).isoformat()
+                if metervalues_until
+                else None
             ),
         },
         TO_REDACT,
