@@ -24,6 +24,7 @@ from custom_components.elvia.const import (
     CONF_TOKEN,
     DOMAIN,
 )
+from custom_components.elvia.diagnostics import async_get_config_entry_diagnostics
 from custom_components.elvia.models import GridTariff, GridTariffCollection
 
 NOW = "2026-12-07T05:30:00+01:00"  # Monday, half an hour before day price
@@ -215,9 +216,9 @@ def api():
         yield instance
 
 
-async def setup(hass: HomeAssistant, freezer, options=None) -> MockConfigEntry:
+async def setup(hass: HomeAssistant, freezer, options=None, now=NOW) -> MockConfigEntry:
     await hass.config.async_set_time_zone("Europe/Oslo")
-    freezer.move_to(NOW)
+    freezer.move_to(now)
     entry = MockConfigEntry(
         domain=DOMAIN, data=DATA, options=options or {}, unique_id="123"
     )
@@ -388,3 +389,205 @@ async def test_options_flow_sets_power_sensor(
 
     assert entry.options[CONF_POWER_SENSOR] == "sensor.power"
     assert hass.states.get("sensor.standard_consumption_this_hour") is not None
+
+
+# --- Responses that go back in time -------------------------------------------
+
+
+def hourly_tariff(start, count):
+    """Cheap hourly tariff intervals from `start`, so capacity can be computed."""
+    first = datetime.fromisoformat(start)
+    return [
+        hour(
+            (first + timedelta(hours=i)).isoformat(),
+            (first + timedelta(hours=i + 1)).isoformat(),
+            0.314,
+            "CHEAP",
+        )
+        for i in range(count)
+    ]
+
+
+def use_tariff(api, hours) -> None:
+    api.tariffquery.side_effect = lambda *_: GridTariff.from_dict(
+        grid_tariff(deepcopy(hours))
+    )
+
+
+def maxhours_response(to_time, hours, from_time="2026-12-01T00:00:00+01:00"):
+    def max_hour(value, start):
+        end = datetime.fromisoformat(start) + timedelta(hours=1)
+        return {"startTime": start, "endTime": end.isoformat(), "value": value}
+
+    return {
+        "meteringpoints": [
+            {
+                "maxHoursCalculatedTime": to_time,
+                "maxHoursFromTime": from_time,
+                "maxHoursToTime": to_time,
+                "maxHoursAggregate": [
+                    {
+                        "averageValue": 0,
+                        "uom": "kWh",
+                        "noOfMonthsBack": 0,
+                        "maxHours": [max_hour(v, s) for v, s in hours],
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def metervalues_response(values):
+    return {
+        "meteringpoints": [
+            {
+                "metervalue": {
+                    "resolutionMinutes": 60,
+                    "timeSeries": [
+                        {
+                            "startTime": start,
+                            "endTime": (
+                                datetime.fromisoformat(start) + timedelta(hours=1)
+                            ).isoformat(),
+                            "value": value,
+                            "uom": "kWh",
+                            "production": False,
+                            "verified": True,
+                        }
+                        for value, start in values
+                    ],
+                }
+            }
+        ]
+    }
+
+
+SAT = (1.25, "2026-12-05T17:00:00+01:00")
+SUN = (1.749, "2026-12-06T17:00:00+01:00")
+FRI = (0.317, "2026-12-04T20:00:00+01:00")
+TUE = (0.25, "2026-12-01T23:00:00+01:00")
+
+# Monday 7.12: what Elvia should return, and what it returned at 01:00.
+GOOD_MAXHOURS = maxhours_response("2026-12-07T00:00:00+01:00", [SUN, SAT, FRI])
+STALE_MAXHOURS = maxhours_response("2026-12-06T00:00:00+01:00", [SAT, FRI, TUE])
+GOOD_METERVALUES = metervalues_response(
+    [SAT, SUN, (0.1, "2026-12-06T23:00:00+01:00")]  # metered until 7.12 00:00
+)
+STALE_METERVALUES = metervalues_response(
+    [SAT, (0.1, "2026-12-05T23:00:00+01:00")]  # metered until 6.12 00:00
+)
+
+HEADROOM = "sensor.standard_capacity_headroom_this_hour"
+MONTH_COST = "sensor.standard_grid_cost_this_month"
+
+
+async def tick_to(hass: HomeAssistant, freezer, when: str) -> None:
+    freezer.move_to(when)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+
+async def setup_monday_night(hass: HomeAssistant, api, freezer) -> MockConfigEntry:
+    use_tariff(api, hourly_tariff("2026-12-07T00:00:00+01:00", 8))
+    api.maxhours.return_value = deepcopy(GOOD_MAXHOURS)
+    api.metervalues.return_value = deepcopy(GOOD_METERVALUES)
+    entry = await setup(hass, freezer, now="2026-12-07T00:55:00+01:00")
+    # 2.0001 * 3 - (1.749 + 1.25)
+    assert float(state(hass, HEADROOM).state) == 3.001
+    return entry
+
+
+async def test_stale_maxhours_and_metervalues_are_rejected_and_retried(
+    hass: HomeAssistant, api, freezer
+) -> None:
+    entry = await setup_monday_night(hass, api, freezer)
+    cost = state(hass, MONTH_COST)
+
+    api.maxhours.return_value = deepcopy(STALE_MAXHOURS)
+    api.metervalues.return_value = deepcopy(STALE_METERVALUES)
+    await tick_to(hass, freezer, "2026-12-07T01:00:30+01:00")
+    assert api.maxhours.await_count == 2
+    assert api.metervalues.await_count == 2
+
+    # The previous data is kept: no extra headroom, nothing unavailable.
+    assert float(state(hass, HEADROOM).state) == 3.001
+    for key in ("consumption_kwh", "metered_until", "energy_cost"):
+        assert state(hass, MONTH_COST).attributes[key] == cost.attributes[key]
+    assert state(hass, MONTH_COST).state != "unavailable"
+
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert diagnostics["rejected"]["maxhours"]["count"] == 1
+    assert diagnostics["rejected"]["metervalues"]["count"] == 1
+    assert diagnostics["rejected"]["maxhours"]["reason"]
+    assert diagnostics["metervalues_until"] == "2026-12-07T00:00:00+01:00"
+    assert diagnostics["available"]["maxhours"] is True
+
+    # Not before five minutes have passed.
+    await tick_to(hass, freezer, "2026-12-07T01:03:00+01:00")
+    assert api.maxhours.await_count == 2
+
+    # Elvia has caught up: the retry is accepted.
+    api.maxhours.return_value = maxhours_response(
+        "2026-12-07T01:00:00+01:00", [SUN, SAT, FRI]
+    )
+    api.metervalues.return_value = metervalues_response(
+        [
+            SAT,
+            SUN,
+            (0.1, "2026-12-06T23:00:00+01:00"),
+            (0.2, "2026-12-07T00:00:00+01:00"),
+        ]
+    )
+    await tick_to(hass, freezer, "2026-12-07T01:06:00+01:00")
+    assert api.maxhours.await_count == 3
+    assert api.metervalues.await_count == 3
+    assert float(state(hass, HEADROOM).state) == 3.001
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert diagnostics["metervalues_until"] == "2026-12-07T01:00:00+01:00"
+
+    # Then once per hour again.
+    await tick_to(hass, freezer, "2026-12-07T01:12:00+01:00")
+    assert api.maxhours.await_count == 3
+
+
+async def test_new_month_is_accepted(hass: HomeAssistant, api, freezer) -> None:
+    use_tariff(api, hourly_tariff("2026-12-31T23:00:00+01:00", 3))
+    api.maxhours.return_value = deepcopy(GOOD_MAXHOURS)
+    api.metervalues.return_value = deepcopy(GOOD_METERVALUES)
+    entry = await setup(hass, freezer, now="2026-12-31T23:55:00+01:00")
+    assert float(state(hass, HEADROOM).state) == 3.001
+
+    api.maxhours.return_value = maxhours_response(
+        "2027-01-01T00:00:00+01:00", [], from_time="2027-01-01T00:00:00+01:00"
+    )
+    api.metervalues.return_value = metervalues_response([])
+    await tick_to(hass, freezer, "2027-01-01T00:00:30+01:00")
+
+    # A new month starts from nothing: (2.0001 * 1) rounded down.
+    assert float(state(hass, HEADROOM).state) == 2.0
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert diagnostics["rejected"]["maxhours"]["count"] == 0
+    assert diagnostics["rejected"]["metervalues"]["count"] == 0
+    assert diagnostics["metervalues_until"] is None
+
+
+async def test_persistent_regression_is_accepted_after_three_hours(
+    hass: HomeAssistant, api, freezer
+) -> None:
+    entry = await setup_monday_night(hass, api, freezer)
+
+    api.maxhours.return_value = deepcopy(STALE_MAXHOURS)
+    api.metervalues.return_value = deepcopy(STALE_METERVALUES)
+    await tick_to(hass, freezer, "2026-12-07T01:00:30+01:00")
+    await tick_to(hass, freezer, "2026-12-07T03:55:00+01:00")
+    assert float(state(hass, HEADROOM).state) == 3.001
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert diagnostics["rejected"]["maxhours"]["count"] == 2
+
+    # Elvia keeps saying so: after three hours its answer is taken as true.
+    await tick_to(hass, freezer, "2026-12-07T04:01:00+01:00")
+    # 2.0001 * 3 - (1.25 + 0.317)
+    assert float(state(hass, HEADROOM).state) == 4.433
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert diagnostics["metervalues_until"] == "2026-12-06T00:00:00+01:00"

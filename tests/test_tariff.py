@@ -451,3 +451,194 @@ def test_accumulator_carries_power_into_the_next_hour():
     assert acc.hour == datetime(2026, 12, 5, 19, tzinfo=OSLO)
     assert acc.complete is True
     assert round(acc.used(datetime(2026, 12, 5, 19, 10, tzinfo=OSLO)), 6) == 0.5
+
+
+# --- Responses that go back in time -------------------------------------------
+#
+# Twice, the first fetch after 01:00 returned data where the previous day was
+# missing from both max hours and meter values. Such responses must be
+# recognised so the coordinator can keep the data it already has.
+
+DEC_1 = "2026-12-01T00:00:00+01:00"
+JAN_1 = "2027-01-01T00:00:00+01:00"
+
+SAT = (1.25, "2026-12-05T17:00:00+01:00")
+SUN = (1.749, "2026-12-06T17:00:00+01:00")
+FRI = (0.317, "2026-12-04T20:00:00+01:00")
+TUE = (0.25, "2026-12-01T23:00:00+01:00")
+THU = (0.24, "2026-12-03T18:00:00+01:00")
+
+
+def maxhours_at(to_time, hours, from_time=DEC_1, calculated=None, previous=None):
+    """A maxhours response with the time fields Elvia reports."""
+
+    aggregates = [
+        {
+            "averageValue": 0,
+            "uom": "kWh",
+            "noOfMonthsBack": 0,
+            "maxHours": [max_hour(value, start) for value, start in hours],
+        }
+    ]
+    if previous is not None:
+        aggregates.append(
+            {
+                "averageValue": 0,
+                "uom": "kWh",
+                "noOfMonthsBack": 1,
+                "maxHours": [max_hour(value, start) for value, start in previous],
+            }
+        )
+    point = {
+        "maxHoursCalculatedTime": calculated or to_time,
+        "maxHoursFromTime": from_time,
+        "maxHoursToTime": to_time,
+        "maxHoursAggregate": aggregates,
+    }
+    if from_time is None:
+        for field in ("maxHoursCalculatedTime", "maxHoursFromTime", "maxHoursToTime"):
+            del point[field]
+    return {"meteringpoints": [point]}
+
+
+def test_maxhours_first_response_is_accepted():
+    new = maxhours_at("2026-12-06T00:00:00+01:00", [SAT, FRI, TUE])
+    assert tariff.maxhours_regression(None, new) is None
+
+
+def test_maxhours_growth_is_accepted():
+    old = maxhours_at("2026-12-06T00:00:00+01:00", [SAT, FRI, TUE])
+    new = maxhours_at("2026-12-07T00:00:00+01:00", [SUN, SAT, FRI])
+    assert tariff.maxhours_regression(old, new) is None
+
+
+def test_maxhours_sunday_night_missing_day_is_rejected():
+    # Sunday 6.12 at 01:00: Saturday (1.25) was gone and the period ended a
+    # day earlier.
+    old = maxhours_at("2026-12-06T00:00:00+01:00", [SAT, FRI, TUE])
+    new = maxhours_at("2026-12-05T00:00:00+01:00", [FRI, TUE, THU])
+    assert tariff.maxhours_regression(old, new) is not None
+
+
+def test_maxhours_monday_night_missing_day_is_rejected():
+    # Monday 7.12 at 01:00: Sunday (1.749) was gone. The time fields are kept
+    # equal here, so only the falling top three can catch it.
+    old = maxhours_at("2026-12-07T00:00:00+01:00", [SUN, SAT, FRI])
+    new = maxhours_at("2026-12-07T00:00:00+01:00", [SAT, FRI, TUE])
+    reason = tariff.maxhours_regression(old, new)
+    assert reason is not None
+    assert "1.749" in reason
+
+
+def test_maxhours_older_to_time_alone_is_rejected():
+    old = maxhours_at("2026-12-07T00:00:00+01:00", [SAT, FRI, TUE])
+    new = maxhours_at("2026-12-06T00:00:00+01:00", [SAT, FRI, TUE])
+    assert "maxHoursToTime" in tariff.maxhours_regression(old, new)
+
+
+def test_maxhours_older_calculated_time_alone_is_rejected():
+    old = maxhours_at(
+        "2026-12-07T00:00:00+01:00",
+        [SAT, FRI, TUE],
+        calculated="2026-12-07T00:10:00+01:00",
+    )
+    new = maxhours_at(
+        "2026-12-07T00:00:00+01:00",
+        [SAT, FRI, TUE],
+        calculated="2026-12-06T00:10:00+01:00",
+    )
+    assert "maxHoursCalculatedTime" in tariff.maxhours_regression(old, new)
+
+
+def test_maxhours_new_month_resets_legitimately():
+    old = maxhours_at("2027-01-01T00:00:00+01:00", [SUN, SAT, FRI])
+    new = maxhours_at(
+        "2027-01-01T00:00:00+01:00", [], from_time=JAN_1, previous=[SUN, SAT, FRI]
+    )
+    assert tariff.maxhours_regression(old, new) is None
+
+
+def test_maxhours_earlier_month_is_rejected():
+    old = maxhours_at("2027-01-02T00:00:00+01:00", [], from_time=JAN_1)
+    new = maxhours_at("2027-01-01T00:00:00+01:00", [SUN, SAT, FRI])
+    assert "maxHoursFromTime" in tariff.maxhours_regression(old, new)
+
+
+def test_maxhours_new_month_without_time_fields_is_accepted():
+    # Without maxHoursFromTime the month is read from the hours themselves.
+    old = maxhours_at(None, [SUN, SAT, FRI], from_time=None)
+    new = maxhours_at(None, [], from_time=None, previous=[SUN, SAT, FRI])
+    assert tariff.maxhours_regression(old, new) is None
+
+
+def test_maxhours_missing_day_without_time_fields_is_rejected():
+    old = maxhours_at(None, [SUN, SAT, FRI], from_time=None)
+    new = maxhours_at(None, [SAT, FRI, TUE], from_time=None)
+    assert tariff.maxhours_regression(old, new) is not None
+
+
+def test_maxhours_without_metering_points_is_not_compared():
+    old = maxhours_at("2026-12-07T00:00:00+01:00", [SUN, SAT, FRI])
+    assert tariff.maxhours_regression(old, {"meteringpoints": []}) is None
+
+
+def utc_meter(start, value):
+    """A meter value with UTC times, like Elvia returns."""
+    return meter(start.replace("+01:00", "+00:00"), value)
+
+
+GOOD_SERIES = [
+    utc_meter("2026-12-05T16:00:00+01:00", 1.25),
+    utc_meter("2026-12-06T16:00:00+01:00", 1.749),
+    utc_meter("2026-12-06T22:00:00+01:00", 0.1),  # metered until 06T23:00Z
+]
+# The series Elvia returned on Monday at 01:00: Sunday is missing.
+STALE_SERIES = [
+    utc_meter("2026-12-05T16:00:00+01:00", 1.25),
+    utc_meter("2026-12-05T23:00:00+01:00", 0.1),  # metered until 06T00:00Z
+]
+
+
+def test_series_until_is_the_latest_end_time():
+    assert tariff.series_until(GOOD_SERIES) == datetime(
+        2026, 12, 6, 23, tzinfo=timezone.utc
+    )
+    assert tariff.series_until([]) is None
+
+
+def test_metervalues_first_response_is_accepted():
+    assert tariff.metervalues_regression(None, STALE_SERIES) is None
+    assert tariff.metervalues_regression([], STALE_SERIES) is None
+
+
+def test_metervalues_monday_night_is_rejected():
+    reason = tariff.metervalues_regression(GOOD_SERIES, STALE_SERIES)
+    assert reason is not None
+    assert "2026-12-06T23:00:00+00:00" in reason
+    assert "2026-12-06T00:00:00+00:00" in reason
+
+
+def test_metervalues_growth_is_accepted():
+    newer = [*GOOD_SERIES, utc_meter("2026-12-06T23:00:00+01:00", 0.2)]
+    assert tariff.metervalues_regression(GOOD_SERIES, newer) is None
+
+
+def test_metervalues_gap_is_rejected():
+    # Same end, but Sunday's 17:00 hour has disappeared.
+    gap = [GOOD_SERIES[0], GOOD_SERIES[2]]
+    assert tariff.metervalues_regression(GOOD_SERIES, gap) is not None
+
+
+def test_headroom_on_the_two_nights_with_and_without_the_missing_day():
+    # Confirms the numbers seen in Home Assistant (threshold 2.0001).
+    sunday = datetime(2026, 12, 6, 1, 0, tzinfo=OSLO)
+    good = {date(2026, 12, 1): 0.25, date(2026, 12, 4): 0.317, date(2026, 12, 5): 1.25}
+    bad = {date(2026, 12, 1): 0.25, date(2026, 12, 4): 0.317}
+    assert tariff.capacity_status(good, levels(), sunday)["headroom"] == 4.433
+    assert tariff.capacity_status(bad, levels(), sunday)["headroom"] == 5.433
+
+    monday = datetime(2026, 12, 7, 1, 0, tzinfo=OSLO)
+    good = {**good, date(2026, 12, 6): 1.749}
+    bad = {date(2026, 12, 1): 0.25, date(2026, 12, 4): 0.317, date(2026, 12, 5): 1.25}
+    assert tariff.capacity_status(good, levels(), monday)["headroom"] == 3.001
+    assert tariff.capacity_status(bad, levels(), monday)["headroom"] == 4.433

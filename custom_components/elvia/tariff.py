@@ -71,6 +71,100 @@ def map_max_hours(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return mapped
 
 
+# Max hours are reported with three decimals.
+_MAX_HOUR_TOLERANCE = 0.0005
+
+
+def _month_of(aggregate: dict[str, Any] | None) -> tuple[int, int] | None:
+    """Return (year, month) of the latest hour in an aggregate."""
+    starts = [
+        _parse(hour["startTime"])
+        for hour in (aggregate or {}).get("maxHours") or []
+        if hour.get("startTime")
+    ]
+    if not starts:
+        return None
+    latest = max(starts)
+    return (latest.year, latest.month)
+
+
+def _response_month(point: dict[str, Any]) -> tuple[int, int] | None:
+    """Work out which month a maxhours response is for, from its hours."""
+
+    aggregates = {
+        aggregate.get("noOfMonthsBack"): aggregate
+        for aggregate in point.get("maxHoursAggregate") or []
+    }
+    current = _month_of(aggregates.get(0))
+    if current is not None:
+        return current
+    previous = _month_of(aggregates.get(1))
+    if previous is None:
+        return None
+    year, month = previous
+    return (year + 1, 1) if month == 12 else (year, month + 1)
+
+
+def _point_time(point: dict[str, Any], field: str) -> datetime | None:
+    value = point.get(field)
+    return _parse(value) if value else None
+
+
+def maxhours_regression(old: dict[str, Any] | None, new: dict[str, Any]) -> str | None:
+    """Say why the maxhours response `new` is older than `old`, or None if not.
+
+    Within a month Elvia's max hours only move forward: the period ends
+    later and the three highest days can only rise. A new month resets
+    them, which is accepted.
+    """
+
+    if old is None:
+        return None
+    old_points = old.get("meteringpoints") or []
+    new_points = new.get("meteringpoints") or []
+    if not old_points or not new_points:
+        return None
+    old_point, new_point = old_points[0], new_points[0]
+
+    old_from = _point_time(old_point, "maxHoursFromTime")
+    new_from = _point_time(new_point, "maxHoursFromTime")
+    if old_from is not None and new_from is not None:
+        if new_from > old_from:
+            return None
+        if new_from < old_from:
+            return (
+                f"maxHoursFromTime went back from {old_from.isoformat()} "
+                f"to {new_from.isoformat()}"
+            )
+    else:
+        old_month = _response_month(old_point)
+        new_month = _response_month(new_point)
+        if old_month is not None and new_month is not None:
+            if new_month > old_month:
+                return None
+            if new_month < old_month:
+                return f"max hours went back from month {old_month} to {new_month}"
+
+    for field in ("maxHoursToTime", "maxHoursCalculatedTime"):
+        old_time = _point_time(old_point, field)
+        new_time = _point_time(new_point, field)
+        if old_time is not None and new_time is not None and new_time < old_time:
+            return (
+                f"{field} went back from {old_time.isoformat()} "
+                f"to {new_time.isoformat()}"
+            )
+
+    old_month_hours = map_max_hours(old)["current_month"]
+    new_month_hours = map_max_hours(new)["current_month"]
+    for index in range(1, MAX_HOUR_COUNT + 1):
+        old_value = old_month_hours[str(index)]["value"] or 0.0
+        new_value = new_month_hours[str(index)]["value"] or 0.0
+        if new_value < old_value - _MAX_HOUR_TOLERANCE:
+            return f"max hour {index} fell from {old_value} to {new_value}"
+
+    return None
+
+
 def daily_tariff(collection: GridTariffCollection) -> list[dict[str, Any]]:
     """Return the energy price for every hour in the response."""
     return [
@@ -203,6 +297,41 @@ def meter_series(data: dict[str, Any]) -> list[dict[str, Any]]:
         for value in metervalue.get("timeSeries") or []
         if not value.get("production") and value.get("value") is not None
     ]
+
+
+def series_until(series: list[dict[str, Any]]) -> datetime | None:
+    """Return the latest end time in a meter value series."""
+    return max((_parse(value["endTime"]) for value in series), default=None)
+
+
+def metervalues_regression(
+    old: list[dict[str, Any]] | None, new: list[dict[str, Any]]
+) -> str | None:
+    """Say why `new` is older than `old`, or None if it is not.
+
+    Both are series for the same month (see meter_series). Meter values only
+    grow within a month, so a series that ends earlier or lacks intervals the
+    previous one had is a stale response.
+    """
+
+    if not old:
+        return None
+    old_until = series_until(old)
+    new_until = series_until(new)
+    if new_until is None or (old_until is not None and new_until < old_until):
+        return (
+            f"metered until went back from {old_until.isoformat()} "
+            f"to {new_until.isoformat() if new_until else None}"
+        )
+    new_starts = {_parse(value["startTime"]) for value in new}
+    missing = [
+        value["startTime"]
+        for value in old
+        if _parse(value["startTime"]) not in new_starts
+    ]
+    if missing:
+        return f"{len(missing)} metered intervals disappeared, first {missing[0]}"
+    return None
 
 
 def hourly_totals(series: list[dict[str, Any]], tz: tzinfo) -> dict[datetime, float]:
