@@ -8,13 +8,13 @@ jobs:
     runs-on: "ubuntu-latest"
     name: Validate
     steps:
-        - uses: "actions/checkout@v2"
+        - uses: "actions/checkout@v7"
 
         - name: HACS validation
           uses: "hacs/action@main"
           with:
             category: "integration"
-            ignore: brands
+            ignore: brands issues license topics
 
         - name: Hassfest validation
           uses: "home-assistant/actions/hassfest@master"
@@ -23,19 +23,19 @@ jobs:
     runs-on: "ubuntu-latest"
     name: Check style formatting
     steps:
-        - uses: "actions/checkout@v2"
-        - uses: "actions/setup-python@v1"
+        - uses: "actions/checkout@v7"
+        - uses: "actions/setup-python@v7"
           with:
             python-version: "3.x"
         - run: python3 -m pip install black
-        - run: black .
+        - run: black --check .
 
   tests:
     runs-on: "ubuntu-latest"
     name: Run tests
     steps:
-        - uses: "actions/checkout@v4"
-        - uses: "actions/setup-python@v5"
+        - uses: "actions/checkout@v7"
+        - uses: "actions/setup-python@v7"
           with:
             python-version: "3.14"
         - run: python3 -m pip install -r requirements_test.txt

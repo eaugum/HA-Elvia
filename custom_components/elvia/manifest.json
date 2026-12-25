@@ -1,13 +1,13 @@
 {
+  "domain": "elvia",
+  "name": "Elvia",
   "codeowners": [
     "@eaugum"
   ],
   "config_flow": true,
   "documentation": "https://github.com/eaugum/HA-Elvia",
-  "domain": "elvia",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/eaugum/HA-Elvia/issues",
-  "name": "Elvia",
   "requirements": [],
   "version": "0.4.1"
 }
