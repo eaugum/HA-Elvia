@@ -39,4 +39,8 @@ jobs:
           with:
             python-version: "3.14"
         - run: python3 -m pip install -r requirements_test.txt
+        # Home Assistant only works with the versions in its own constraints file.
+        - run: |
+            constraints=$(python3 -c "from importlib.resources import files; print(files('homeassistant') / 'package_constraints.txt')")
+            python3 -m pip install -r requirements_test.txt -c "$constraints"
         - run: python3 -m pytest
